@@ -14,6 +14,9 @@ from techtory_cobotta_isaaclab.spawners.spawners_cfg import (
     CobottaRg6UsdFileCfg as CobottaRg6UsdFileCfg,
 )
 from techtory_cobotta_isaaclab.spawners.spawners_cfg import (
+    FlatMeshCfg as FlatMeshCfg,
+)
+from techtory_cobotta_isaaclab.spawners.spawners_cfg import (
     GraspableUsdFileCfg as GraspableUsdFileCfg,
 )
 from techtory_cobotta_isaaclab.spawners.spawners_cfg import (

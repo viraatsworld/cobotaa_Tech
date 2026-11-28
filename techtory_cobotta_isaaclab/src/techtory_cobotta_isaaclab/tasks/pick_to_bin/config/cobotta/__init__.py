@@ -15,6 +15,8 @@ _VARIANTS = {
     # task id: (env config, PPO config)
     "TechtoryCobottaIsaaclab-HammerToBin-COBOTTA": ("HammerToBinEnvCfg", "PPORunnerCfg"),
     "TechtoryCobottaIsaaclab-HammerToBin-COBOTTA-Play": ("HammerToBinEnvCfg_PLAY", "PPORunnerCfg"),
+    "TechtoryCobottaIsaaclab-HammerShelfToBin-COBOTTA": ("HammerShelfToBinEnvCfg", "ShelfPPORunnerCfg"),
+    "TechtoryCobottaIsaaclab-HammerShelfToBin-COBOTTA-Play": ("HammerShelfToBinEnvCfg_PLAY", "ShelfPPORunnerCfg"),
     "TechtoryCobottaIsaaclab-SodaCanToBin-COBOTTA": ("SodaCanToBinEnvCfg", "SodaCanPPORunnerCfg"),
     "TechtoryCobottaIsaaclab-SodaCanToBin-COBOTTA-Play": ("SodaCanToBinEnvCfg_PLAY", "SodaCanPPORunnerCfg"),
 }

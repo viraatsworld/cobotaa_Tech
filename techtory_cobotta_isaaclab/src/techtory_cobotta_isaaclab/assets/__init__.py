@@ -39,7 +39,7 @@ WORKCELL_USD: Path = ASSETS_DIR / "workcells" / "techtory_cell.usd"
 SHELF_USD: Path = ASSETS_DIR / "objects" / "shelf.usd"
 """A 1.0 m x 0.3 m x 0.8 m steel shelf with three boards."""
 
-HAMMER_USD: Path = ASSETS_DIR / "objects" / "hammer1.usd"
+HAMMER_USD: Path = Path(__file__).parent / "hammer_realistic" / "hammer_realistic.usda"
 SODA_CAN_USD: Path = ASSETS_DIR / "objects" / "soda_can.usd"
 
 PALLET_USD: Path = ASSETS_DIR / "objects" / "pallet.usd"

@@ -128,6 +128,12 @@ _ARM_DAMPING_PER_DEG = (38.0729, 126.1428, 44.31, 35.0, 35.0, 35.0)
 # robot USD also authors as maxJointVelocity.
 _ARM_VELOCITY_LIMIT = (0.397935, 0.331612, 0.397935, 0.497418, 0.497418, 0.596903)
 
+# Reflected motor inertia [kg*m^2]: a geared arm has it, the USD authors none. With
+# none, PhysX holds J3 ~0.07 rad off its target whenever J2 moves, and the IK makes
+# up for it with J2, so the arm sinks on the way in (and onto a shelf board). 1.0
+# removes that, 0.5 only mostly. A guess, not a datasheet number.
+_ARM_ARMATURE = 1.0
+
 _ARM_ACTUATOR = ImplicitActuatorCfg(
     joint_names_expr=["cobotta_pro_joint_[1-6]"],
     stiffness={j: k * _PER_DEG for j, k in zip(ARM_JOINTS, _ARM_STIFFNESS_PER_DEG, strict=True)},
@@ -137,6 +143,7 @@ _ARM_ACTUATOR = ImplicitActuatorCfg(
     # effort="1" that was raised everywhere else. 1 N*m lets any off-axis payload
     # twist the wrist, so J6 gets the same 60.
     joint_effort_limit=60.0,
+    armature=_ARM_ARMATURE,
 )
 
 # The Isaac Sim demo's force-limited grip (spawn_robot.configure_gripper_drive and
@@ -182,14 +189,23 @@ _GRIPPER_MIMIC_ACTUATOR = ImplicitActuatorCfg(
 COBOTTA_RG6_CFG = ArticulationCfg(
     spawn=CobottaRg6UsdFileCfg(
         usd_path=str(COBOTTA_RG6_USD),
+        # Contact reports on every link, for a scene's ARM_CONTACT_CFG (scene/scene_cfg.py).
+        activate_contact_sensors=True,
         articulation_props=PhysxArticulationRootPropertiesCfg(
             # The asset authors self-collisions ON at the root. Once the RG6 links
             # have shapes, the four-bar's overlapping knuckles push each other
             # apart and the jaw jams with nothing in it.
             enabled_self_collisions=False,
-            # As authored; restated so the articulation's solver budget is visible here.
+            # As authored, but velocity iterations raised from 1: at 1, a hard grasp's contact
+            # impulse (scripts/check_pick_to_bin.py measured up to 1065 N / 278 N*m on the wrist at
+            # the close/lift phases) goes under-resolved for a tick, letting a joint's velocity
+            # briefly overshoot its drive limit (the probe's "an arm joint exceeded its velocity
+            # limit" failure, measured joint accel 33-45 rad/s^2 against a commanded 2.45). PhysX's
+            # TGS solver changes behaviour above 4 (its own warning), so this is as far as the knob
+            # goes; the probe still sees genuine hard collisions near the shelf's newly reachable
+            # far ends (layout.SHELF_SPAWN_ZONES) that no solver setting fixes -- see its call site.
             solver_position_iteration_count=32,
-            solver_velocity_iteration_count=1,
+            solver_velocity_iteration_count=4,
         ),
     ),
     init_state=ArticulationCfg.InitialStateCfg(

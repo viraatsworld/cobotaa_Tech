@@ -37,7 +37,9 @@ from isaaclab.utils.math import quat_apply, quat_inv, quat_mul, skew_symmetric_m
 
 from techtory_cobotta_isaaclab.robot.top_down import (
     rate_limit,
+    rotvec_from_quat,
     smooth_step,
+    step_pose_target,
     step_target,
     top_down_quat,
     wrap_to_pi,
@@ -47,9 +49,9 @@ from techtory_cobotta_isaaclab.robot.top_down import (
 if TYPE_CHECKING:
     from isaaclab.envs import ManagerBasedEnv
 
-    from techtory_cobotta_isaaclab.robot.actions import TopDownTcpTargetActionCfg
+    from techtory_cobotta_isaaclab.robot.actions import TcpPoseTargetActionCfg, TopDownTcpTargetActionCfg
 
-__all__ = ["TopDownTcpTargetAction"]
+__all__ = ["TcpPoseTargetAction", "TopDownTcpTargetAction"]
 
 
 class TopDownTcpTargetAction(DifferentialInverseKinematicsAction):
@@ -184,6 +186,17 @@ class TopDownTcpTargetAction(DifferentialInverseKinematicsAction):
             self._target_yaw[live] = yaw[live]
 
         command = torch.cat([self._target_pos, top_down_quat(self._target_yaw)], dim=-1)
+        self._drive_joints(command, ee_pos, ee_quat, joint_pos, hold)
+
+    def _drive_joints(
+        self,
+        command: torch.Tensor,
+        ee_pos: torch.Tensor,
+        ee_quat: torch.Tensor,
+        joint_pos: torch.Tensor,
+        hold: torch.Tensor,
+    ) -> None:
+        """Differential IK towards the pose ``command`` ``(N, 7)``, then the rate-limited joint targets."""
         self._ik_controller.set_command(command, ee_pos, ee_quat)
         joint_des = self._ik_controller.compute(ee_pos, ee_quat, self._compute_frame_jacobian(), joint_pos)
         joint_des = torch.maximum(torch.minimum(joint_des, self._joint_upper), self._joint_lower)
@@ -225,3 +238,86 @@ class TopDownTcpTargetAction(DifferentialInverseKinematicsAction):
         self._command_vel[env_ids] = 0.0
         self._target_vel[env_ids] = 0.0
         self._anchor_countdown[env_ids] = 2
+
+
+class TcpPoseTargetAction(TopDownTcpTargetAction):
+    """6-D action ``[vx, vy, vz, wx, wy, wz]``: the linear and angular velocity of the commanded TCP target.
+
+    Robot base frame, the rotation about the TCP. As :class:`TopDownTcpTargetAction`
+    in everything else -- the per-step scaling, the target gliding at a limited
+    acceleration, the lead it may take on the actual TCP, the workspace box, the
+    IK and the rate-limited joint targets -- but the target's orientation is
+    free: the gripper can tilt, up to
+    :attr:`~TcpPoseTargetActionCfg.max_tilt` off straight down. With
+    :attr:`~TcpPoseTargetActionCfg.tilt_return_rate` set, the target tilts back
+    towards straight down unless the action keeps tilting it. With
+    :attr:`~TcpPoseTargetActionCfg.wrist_keepout` set, the target moves out
+    rather than bring the wrist over J1.
+    """
+
+    cfg: TcpPoseTargetActionCfg
+
+    def __init__(self, cfg: TcpPoseTargetActionCfg, env: ManagerBasedEnv):
+        super().__init__(cfg, env)
+        n = self.num_envs
+        self._target_quat = torch.zeros(n, 4, device=self.device)
+        self._target_quat[:, 3] = 1.0
+        self._command_vel = torch.zeros(n, 6, device=self.device)
+        self._target_vel = torch.zeros(n, 6, device=self.device)
+        accel = [cfg.tcp_acceleration] * 3 + [cfg.rot_acceleration] * 3
+        self._max_vel_change = torch.tensor(accel, device=self.device) * self._physics_dt
+        self._step_scale = torch.tensor([cfg.pos_step] * 3 + [cfg.rot_step] * 3, device=self.device)
+
+    @property
+    def action_dim(self) -> int:
+        return 6
+
+    @property
+    def target_quat_b(self) -> torch.Tensor:
+        """Commanded TCP orientation ``(x, y, z, w)`` in the robot base frame, ``(num_envs, 4)``."""
+        return self._target_quat
+
+    @property
+    def target_lead(self) -> torch.Tensor:
+        """How far the commanded target is ahead of the actual TCP: ``[dx, dy, dz, rx, ry, rz]`` ``(num_envs, 6)``.
+
+        The position difference and the rotation vector from the TCP's
+        orientation to the target's, robot base frame.
+        """
+        ee_pos, ee_quat = self._compute_frame_pose()
+        rot = rotvec_from_quat(quat_mul(self._target_quat, quat_inv(ee_quat)))
+        return torch.cat([self._target_pos - ee_pos, rot], dim=-1)
+
+    def apply_actions(self) -> None:
+        ee_pos, ee_quat = self._compute_frame_pose()
+        joint_pos = self._asset.data.joint_pos.torch[:, self._joint_ids]
+
+        live = self._anchor_countdown == 0
+        anchor = self._anchor_countdown == 1
+        if anchor.any():
+            self._target_pos[anchor] = ee_pos[anchor]
+            self._target_quat[anchor] = ee_quat[anchor]
+        hold = (self._anchor_countdown == 2).unsqueeze(-1)
+        self._anchor_countdown = (self._anchor_countdown - 1).clamp(min=0)
+
+        if live.any():
+            self._target_vel = rate_limit(self._target_vel, self._command_vel, self._max_vel_change)
+            pos, quat = step_pose_target(
+                self._target_pos,
+                self._target_quat,
+                ee_pos,
+                ee_quat,
+                self._target_vel * self._physics_dt,
+                self.cfg.max_lead_pos,
+                self.cfg.max_lead_rot,
+                self._workspace,
+                self.cfg.max_tilt,
+                None if self.cfg.tilt_return_rate is None else self.cfg.tilt_return_rate * self._physics_dt,
+                wrist_lever=self.cfg.wrist_lever,
+                wrist_keepout=self.cfg.wrist_keepout,
+            )
+            self._target_pos[live] = pos[live]
+            self._target_quat[live] = quat[live]
+
+        command = torch.cat([self._target_pos, self._target_quat], dim=-1)
+        self._drive_joints(command, ee_pos, ee_quat, joint_pos, hold)

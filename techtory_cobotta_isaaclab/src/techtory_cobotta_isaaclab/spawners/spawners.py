@@ -17,20 +17,24 @@ Imported only when a scene is spawned, i.e. after Kit is up, so ``pxr`` is safe.
 from __future__ import annotations
 
 import logging
+from collections.abc import Sequence
 from typing import TYPE_CHECKING
 
 # Private, but it is the entry point Isaac Lab's own USD spawner wrappers use.
 # tests/test_robot_cfg.py fails if an Isaac Lab upgrade moves it.
 from isaaclab.sim.spawners.from_files.from_files import _spawn_from_usd_file
 from isaaclab.sim.spawners.materials.physics_materials import spawn_physics_material
-from isaaclab.sim.utils import bind_physics_material, clone
+
+# Private too: the body of Isaac Lab's own shape spawners (spawn_cuboid and the rest).
+from isaaclab.sim.spawners.shapes.shapes import _spawn_geom_from_prim_type
+from isaaclab.sim.utils import bind_physics_material, clone, get_current_stage
 
 if TYPE_CHECKING:
     from pxr import Usd
 
     from . import spawners_cfg
 
-__all__ = ["spawn_cobotta_rg6", "spawn_graspable_usd", "spawn_static_usd"]
+__all__ = ["spawn_cobotta_rg6", "spawn_flat_mesh", "spawn_graspable_usd", "spawn_static_usd"]
 
 logger = logging.getLogger(__name__)
 
@@ -46,9 +50,10 @@ def spawn_cobotta_rg6(
     orientation: tuple[float, float, float, float] | None = None,
     **kwargs,
 ) -> Usd.Prim:
-    """Spawn the Cobotta + RG6 and give the gripper real collision shapes."""
+    """Spawn the Cobotta + RG6 and give the arm and the gripper real collision shapes."""
     prim = _spawn_from_usd_file(prim_path, cfg.usd_path, cfg, translation, orientation)
     _drop_dangling_references(prim.GetStage(), prim_path)
+    _move_link_colliders_onto_meshes(prim.GetStage(), f"{prim_path}/{cfg.arm_prim}", cfg.arm_links)
     gripper_path = f"{prim_path}/{cfg.gripper_prim}"
     _repair_mesh_merge_colliders(prim.GetStage(), gripper_path)
 
@@ -89,6 +94,47 @@ def _drop_dangling_references(stage: Usd.Stage, root_path: str) -> None:
                     dropped.append(f"{spec.path} -> {ref.primPath}")
     if dropped:
         logger.info("Dangling references dropped under '%s': %s", root_path, dropped)
+
+
+def _move_link_colliders_onto_meshes(stage: Usd.Stage, root_path: str, links: Sequence[str]) -> None:
+    """Move each link's collision APIs from the Xform they are authored on to the meshes below it.
+
+    A collision shape is a gprim: the USD physics parser makes none of an Xform
+    without a mesh-merge collection, so as authored the Cobotta's links pass
+    through the shelf, the table and the bin. ``CollisionAPI`` and
+    ``MeshCollisionAPI`` go to every mesh under the Xform, with the approximation
+    authored there (a convex hull on every link), and come off the Xform, so no
+    backend that did read it gets the shape twice.
+    """
+    from pxr import Usd, UsdGeom, UsdPhysics
+
+    moved = {}
+    for link in links:
+        collisions = stage.GetPrimAtPath(f"{root_path}/{link}/collisions")
+        if not collisions.IsValid():
+            raise ValueError(f"Link '{link}' has no collisions prim under '{root_path}'.")
+        # Collect first: once a mesh has the API, the walk would find it as a holder too.
+        holders = [
+            p for p in Usd.PrimRange(collisions) if p.HasAPI(UsdPhysics.CollisionAPI) and not p.IsA(UsdGeom.Gprim)
+        ]
+        for holder in holders:
+            approximation = UsdPhysics.MeshCollisionAPI(holder).GetApproximationAttr().Get()
+            holder.RemoveAPI(UsdPhysics.MeshCollisionAPI)
+            holder.RemoveAPI(UsdPhysics.CollisionAPI)
+            for mesh in Usd.PrimRange(holder):
+                if mesh.IsA(UsdGeom.Mesh):
+                    UsdPhysics.CollisionAPI.Apply(mesh)
+                    UsdPhysics.MeshCollisionAPI.Apply(mesh).CreateApproximationAttr(
+                        approximation or UsdPhysics.Tokens.convexHull
+                    )
+                    moved[link] = moved.get(link, 0) + 1
+
+    # Fail loudly: an arm without shapes still moves, and the only symptom is a
+    # policy that reaches through the shelf.
+    missing = [link for link in links if link not in moved]
+    if missing:
+        raise RuntimeError(f"No collider moved onto a mesh for {missing} under '{root_path}'.")
+    logger.info("Link colliders moved onto meshes: %s", moved)
 
 
 def _repair_mesh_merge_colliders(stage: Usd.Stage, root_path: str) -> None:
@@ -175,3 +221,36 @@ def spawn_graspable_usd(
         raise ValueError(f"'{cfg.usd_path}' must hold exactly one rigid body, found {len(bodies)}.")
     UsdPhysics.MassAPI.Apply(bodies[0]).CreateMassAttr(float(cfg.mass))
     return prim
+
+
+@clone
+def spawn_flat_mesh(
+    prim_path: str,
+    cfg: spawners_cfg.FlatMeshCfg,
+    translation: tuple[float, float, float] | None = None,
+    orientation: tuple[float, float, float, float] | None = None,
+    **kwargs,
+) -> Usd.Prim:
+    """Spawn :class:`~.spawners_cfg.FlatMeshCfg`'s rectangles as one flat mesh, the way Isaac Lab spawns a cuboid.
+
+    One quad per rectangle, facing +z, drawn from both sides; no subdivision, so the corners stay square.
+    """
+    from pxr import Gf, Vt
+
+    points, indices = [], []
+    for x0, y0, x1, y1 in cfg.rects:
+        indices += range(len(points), len(points) + 4)
+        points += [Gf.Vec3f(x0, y0, 0.0), Gf.Vec3f(x1, y0, 0.0), Gf.Vec3f(x1, y1, 0.0), Gf.Vec3f(x0, y1, 0.0)]
+    lo = Gf.Vec3f(min(p[0] for p in points), min(p[1] for p in points), 0.0)
+    hi = Gf.Vec3f(max(p[0] for p in points), max(p[1] for p in points), 0.0)
+    attributes = {
+        "points": Vt.Vec3fArray(points),
+        "faceVertexCounts": Vt.IntArray([4] * len(cfg.rects)),
+        "faceVertexIndices": Vt.IntArray(indices),
+        "extent": Vt.Vec3fArray([lo, hi]),
+        "subdivisionScheme": "none",
+        "doubleSided": True,
+    }
+    stage = get_current_stage()
+    _spawn_geom_from_prim_type(prim_path, cfg, "Mesh", attributes, translation, orientation, stage=stage)
+    return stage.GetPrimAtPath(prim_path)

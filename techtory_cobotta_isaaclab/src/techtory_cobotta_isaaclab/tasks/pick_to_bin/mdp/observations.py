@@ -11,6 +11,10 @@ are the same rotation, and the grasp error is only defined modulo a half turn,
 so raw values would jump where nothing physical does. The grasp yaw error is
 encoded as sin/cos of *twice* the error, which is smooth across that half turn.
 For an object that is round seen from above, both yaws read 0.
+
+The 6-D task's gripper tilts, so its orientation is given as two of its axes
+(:func:`tcp_axes_b`), continuous where angles wrap, and the grasp axis as seen
+from the gripper (:func:`grasp_axis_tcp`).
 """
 
 from __future__ import annotations
@@ -19,9 +23,7 @@ from typing import TYPE_CHECKING
 
 import torch
 
-from isaaclab.utils.math import quat_apply_inverse, quat_unique, subtract_frame_transforms
-
-from techtory_cobotta_isaaclab.scene import layout
+from isaaclab.utils.math import quat_apply, quat_apply_inverse, quat_unique, subtract_frame_transforms
 
 from . import state
 
@@ -29,7 +31,7 @@ if TYPE_CHECKING:
     from isaaclab.envs import ManagerBasedEnv
 
 __all__ = [
-    "bin_offset_b",
+    "grasp_axis_tcp",
     "grasp_offset_b",
     "grasp_target_b",
     "grasp_yaw_error_sincos",
@@ -41,6 +43,8 @@ __all__ = [
     "object_picked",
     "object_quat_b",
     "object_yaw_sincos",
+    "place_offset_b",
+    "tcp_axes_b",
     "tcp_pos_b",
     "tcp_target_lead",
     "tcp_yaw_sincos",
@@ -87,8 +91,39 @@ def tcp_yaw_sincos(env: ManagerBasedEnv) -> torch.Tensor:
     return _sincos(state.tcp_yaw(env) - _base_yaw(env))
 
 
+def tcp_axes_b(env: ManagerBasedEnv) -> torch.Tensor:
+    """The TCP's x axis (the jaw closes across it) and z axis (approach), robot base frame ``(N, 6)``.
+
+    The full orientation, for the 6-D action, without a quaternion's sign flip or an angle's wrap.
+    """
+    base_quat = _base(env)[1]
+    quat = state.tcp_pose(env)[1]
+    axes = torch.zeros(env.num_envs, 2, 3, device=env.device)
+    axes[:, 0, 0] = 1.0
+    axes[:, 1, 2] = 1.0
+    world = quat_apply(quat.unsqueeze(1).expand(-1, 2, 4), axes)
+    return quat_apply_inverse(base_quat.unsqueeze(1).expand(-1, 2, 4), world).reshape(env.num_envs, 6)
+
+
+def grasp_axis_tcp(env: ManagerBasedEnv) -> torch.Tensor:
+    """The object's grasp axis in the TCP frame, as a line, not a direction: ``(N, 6)``; zeros for round objects.
+
+    What turning the jaw onto the handle has left to do, whatever the tilt. A parallel jaw grasps the
+    handle the same either way round, so the hammer turned by a half turn -- head towards the robot or
+    away -- must read the same, or the policy learns the two as different tasks and turns the wrist
+    half a turn to "match" one of them. With ``a`` the unit axis in the TCP frame, this is the upper
+    triangle of ``a a^T``, ``(ax^2, ay^2, az^2, ax ay, ax az, ay az)``: unchanged by ``a -> -a`` and smooth
+    everywhere (flipping ``a`` towards the TCP's +x instead would jump where the axis is square to x --
+    at the home pose, where every shelf episode starts). Aligned, it is ``(1, 0, 0, 0, 0, 0)``.
+    """
+    a = quat_apply_inverse(state.tcp_pose(env)[1], state.grasp_axis(env))
+    x, y, z = a.unbind(dim=-1)
+    return torch.stack([x * x, y * y, z * z, x * y, x * z, y * z], dim=-1)
+
+
 def tcp_target_lead(env: ManagerBasedEnv) -> torch.Tensor:
-    """Commanded TCP target minus actual TCP ``[dx, dy, dz, dyaw]`` ``(N, 4)``, robot base frame.
+    """Commanded TCP target minus actual TCP ``[dx, dy, dz, dyaw]`` ``(N, 4)``, robot base frame;
+    ``[dx, dy, dz, rx, ry, rz]`` ``(N, 6)`` with the 6-D action.
 
     The arm action's own state: it says whether the arm is still catching up with
     what was commanded. Known on the real robot too (command minus forward kinematics).
@@ -123,10 +158,9 @@ def grasp_yaw_error_sincos(env: ManagerBasedEnv) -> torch.Tensor:
     return _sincos(2.0 * state.grasp_yaw_error(env))
 
 
-def bin_offset_b(env: ManagerBasedEnv) -> torch.Tensor:
-    """:data:`layout.BIN_TARGET` minus the object's centre [m] ``(N, 3)``."""
-    target = torch.tensor(layout.BIN_TARGET, device=env.device).expand(env.num_envs, 3)
-    return _vector_b(env, target - state.object_center(env))
+def place_offset_b(env: ManagerBasedEnv) -> torch.Tensor:
+    """This episode's place target in the bin minus the object's centre [m] ``(N, 3)``."""
+    return _vector_b(env, state.place_target(env) - state.object_center(env))
 
 
 ##

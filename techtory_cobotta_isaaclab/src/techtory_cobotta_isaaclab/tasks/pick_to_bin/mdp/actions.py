@@ -46,7 +46,8 @@ class ProximityGripperAction(ActionTerm):
       backed off :attr:`ProximityGripperActionCfg.rearm_distance`, so a miss
       cannot chatter.
     * CLOSED -> RELEASED when every corner of the object is over the bin, within
-      the release height (:func:`state.object_over_bin`).
+      the release height -- or, with the env's ``place_in_bin``, level and lowered
+      to within 8 cm of the bin floor (:func:`state.object_over_bin`).
     """
 
     cfg: ProximityGripperActionCfg
@@ -62,7 +63,7 @@ class ProximityGripperAction(ActionTerm):
         self._closed_without_grasp = torch.zeros(n, device=self.device)
         self._lost_this_step = torch.zeros(n, dtype=torch.bool, device=self.device)
         self._empty = torch.zeros(n, 0, device=self.device)
-        self._open = torch.full((n, 1), GRIPPER_OPEN, device=self.device)
+        self._open = torch.full((n, 1), cfg.open_position, device=self.device)
         self._closed = torch.full((n, 1), GRIPPER_CLOSED, device=self.device)
 
     @property
@@ -76,6 +77,14 @@ class ProximityGripperAction(ActionTerm):
     @property
     def processed_actions(self) -> torch.Tensor:
         return self._empty
+
+    @property
+    def open_target(self) -> torch.Tensor:
+        """``finger_joint`` target [rad] while open, per env ``(num_envs, 1)``: ``cfg.open_position``.
+
+        Writable, for checks that try several openings in one run.
+        """
+        return self._open
 
     @property
     def closed(self) -> torch.Tensor:
@@ -158,6 +167,14 @@ class ProximityGripperActionCfg(ActionTermCfg):
 
     rearm_distance: float = 0.03
     """After a miss, the TCP must back off this far from the grasp target before the rule closes again [m]."""
+
+    open_position: float = GRIPPER_OPEN
+    """``finger_joint`` target while open [rad]: fully open (-0.62, 151 mm between the pads) by default.
+
+    Less open (towards 0, 94 mm; 0.31, 49 mm) shortens the pads' sweep as they
+    close: with a tilted gripper, how far the lower pad swings down towards the
+    surface the object lies on.
+    """
 
     close_timeout: float = 3.0
     """Closed this long [s] without holding the handle counts as a miss.

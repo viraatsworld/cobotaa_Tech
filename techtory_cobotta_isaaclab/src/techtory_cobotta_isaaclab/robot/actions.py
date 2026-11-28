@@ -14,6 +14,8 @@ custom term: only ``finger_joint`` is driven -- PhysX moves the five mimic joint
 
 from __future__ import annotations
 
+import math
+
 from isaaclab.controllers.differential_ik_cfg import DifferentialIKControllerCfg
 from isaaclab.envs import mdp
 from isaaclab.envs.mdp.actions.actions_cfg import DifferentialInverseKinematicsActionCfg
@@ -127,3 +129,55 @@ class TopDownTcpTargetActionCfg(DifferentialInverseKinematicsActionCfg):
 
     workspace_max: tuple[float, float, float] | None = None
     """Upper corner of that box [m], robot base frame."""
+
+
+@configclass
+class TcpPoseTargetActionCfg(TopDownTcpTargetActionCfg):
+    """6-D arm action ``[vx, vy, vz, wx, wy, wz]``: steps of a TCP target that may tilt, in the robot base frame.
+
+    See :class:`~techtory_cobotta_isaaclab.robot.tcp_action.TcpPoseTargetAction`.
+    Translation as :class:`TopDownTcpTargetActionCfg`; the rotation's limits
+    are its yaw limits, applied to the whole rotation vector's components.
+    """
+
+    class_type: type | str = "techtory_cobotta_isaaclab.robot.tcp_action:TcpPoseTargetAction"
+
+    rot_step: float = 0.012
+    """Largest rotation per policy step about each base axis [rad]: 0.3 rad/s at 25 Hz, as the yaw."""
+
+    rot_acceleration: float = 1.0
+    """Largest angular acceleration of the commanded TCP target [rad/s^2], per axis: MoveIt's joint limit."""
+
+    max_lead_rot: float = 0.1
+    """How far the commanded orientation may lead the actual TCP's [rad]."""
+
+    max_tilt: float | None = math.pi / 2.0
+    """Largest angle [rad] of the approach axis off straight down. Pi/2: up to horizontal, never pointing up."""
+
+    tilt_return_rate: float | None = None
+    """How fast the commanded target tilts back towards straight down [rad/s], whatever the action; None: off.
+
+    A spring, not a limit: to tilt the gripper the action has to turn it faster
+    than this, and to hold a tilt keep turning it at this rate. With no
+    rotation commanded, the gripper rights itself, and with it the arm's
+    posture -- on a 6-joint arm the TCP's orientation fixes the joints. Yaw (about
+    the vertical) is untouched.
+    """
+
+    wrist_lever: float = 0.41
+    """From the TCP back along the approach axis to where J6's axis meets J5's [m].
+
+    The 0.25 m TCP offset plus the 0.16 m from J5 to J6 along J6 (cvrb0609 URDF).
+    """
+
+    wrist_keepout: float | None = None
+    """Least distance [m] of that wrist point from J1's axis, the base frame's z axis; None: no bound.
+
+    With the wrist over J1 the arm is singular (the shoulder singularity), and
+    the IK passes through it into the configuration that reaches over the arm's
+    back, then stays there: J1 half a turn round, J2 leaning back, J4 wound onto
+    its limit. The commanded TCP is moved out until the wrist point is this far
+    off the axis; its orientation is kept. The singular point proper, where J4's
+    axis meets J5's, lies 0.15 m along J5's axis from this one, so it stays at
+    least ``wrist_keepout - 0.15`` off the axis.
+    """

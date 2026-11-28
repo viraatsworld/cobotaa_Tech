@@ -6,12 +6,50 @@ soda can. The robot, gripper, cell, shelf and objects are loaded from the same U
 [`techtory_cobotta_isaacsim`](../techtory_cobotta_isaacsim) uses, with the same tuning. There is no
 ROS in this package.
 
+## Latest training
+
+The newest run is `2026-11-05_15-18-55`, at commit `3a4ec82`. It trained the
+`TechtoryCobottaIsaaclab-HammerShelfToBin-COBOTTA` task (hammer from the shelf boards or the table into
+the bin) on 4096 environments. It resumed from `model_35996` for 3000 more iterations and ended at
+`model_38995`, after about 13 h.
+
+```bash
+cd ~/Techtory/src/techtory_cobotta_isaaclab
+
+# Train: the latest run, resumed from model_35996 for 3000 more iterations, headless
+uv run --extra isaacsim isaaclab train --rl_library rsl_rl \
+  --task TechtoryCobottaIsaaclab-HammerShelfToBin-COBOTTA \
+  --checkpoint logs/rsl_rl/techtory_cobotta_hammer_shelf_to_bin/2026-11-03_21-10-30/model_35996.pt \
+  --max_iterations 3000 --viz none
+
+# Continue from where it ended (model_38995), 3000 more iterations
+uv run --extra isaacsim isaaclab train --rl_library rsl_rl \
+  --task TechtoryCobottaIsaaclab-HammerShelfToBin-COBOTTA \
+  --checkpoint logs/rsl_rl/techtory_cobotta_hammer_shelf_to_bin/2026-11-05_15-18-55/model_38995.pt \
+  --max_iterations 3000 --viz none
+
+# Follow the training live
+python3 scripts/plot_training.py --own --watch 60
+
+# Watch the newest model (16 environments)
+uv run --extra isaacsim isaaclab play --rl_library rsl_rl \
+  --task TechtoryCobottaIsaaclab-HammerShelfToBin-COBOTTA-Play --checkpoint latest --viz kit
+
+# Measure it: success per spawn zone
+uv run --extra isaacsim python scripts/eval_policy.py \
+  --checkpoint logs/rsl_rl/techtory_cobotta_hammer_shelf_to_bin/2026-11-05_15-18-55/model_38995.pt
+```
+
+On a resume, `--max_iterations` is the number of iterations to **add**, not a total.
+
 The registered tasks are:
 
 - `TechtoryCobottaIsaaclab-Base-COBOTTA` — the cell with the robot and no reward: a base to build tasks on.
 - `TechtoryCobottaIsaaclab-HammerToBin-COBOTTA` and `TechtoryCobottaIsaaclab-SodaCanToBin-COBOTTA`
   (each with `-Play`) — RL: pick the object up from the table and drop it into the blue pallet. See
   [Pick-to-bin tasks](#pick-to-bin-tasks).
+- `TechtoryCobottaIsaaclab-HammerShelfToBin-COBOTTA` (with `-Play`) — RL: the same, with the hammer
+  on the shelf boards or the table. See [Latest training](#latest-training).
 
 ## Virtual environment & installation
 
@@ -212,6 +250,17 @@ uv run --extra isaacsim python scripts/check_pick_to_bin.py --task $TASK --num_e
 uv run --extra isaacsim isaaclab train --rl_library rsl_rl --task $TASK --viz none
 uv run --extra isaacsim isaaclab play  --rl_library rsl_rl --task $TASK-Play --checkpoint latest --viz kit
 tensorboard --logdir logs/rsl_rl
+
+# Fine-tune: resume from a checkpoint for more iterations (e.g. after a config change)
+uv run --extra isaacsim isaaclab train --rl_library rsl_rl --task $TASK \
+  --checkpoint logs/rsl_rl/<experiment_name>/<run_timestamp>/model_<iteration>.pt \
+  --max_iterations <iterations_to_add> --viz none
+
+# e.g. the shelf task, from its latest checkpoint, 3000 more iterations
+uv run --extra isaacsim isaaclab train --rl_library rsl_rl \
+  --task TechtoryCobottaIsaaclab-HammerShelfToBin-COBOTTA \
+  --checkpoint logs/rsl_rl/techtory_cobotta_hammer_shelf_to_bin/2026-11-05_15-18-55/model_38995.pt \
+  --max_iterations 3000 --viz none
 ```
 
 The checks are about the setup, not success: the scripted probe only fails if *no* episode can
@@ -254,15 +303,22 @@ A jittery policy therefore cannot jerk the arm, and the arm lags its command a l
 sees that lag (`tcp_target_lead`), and must brake for it as the arm itself does. The gripper is not
 learned: a rule closes it when the TCP is
 within 8 mm of the grasp target (6 mm in height) with the jaw within 15° of across the grasp axis,
-reopens after a miss, and lets go once every corner of the object is over the pallet. It runs the
+reopens after a miss, and lets go once every corner of the object is over the pallet and its centre is
+within 3 cm of the episode's place target (below). It runs the
 same drive as the base task, at 15 N·m (about 95 N per pad; the base task's 5 N·m lets the hammer's
 handle slip).
+
+**Place target.** Each reset draws where in the pallet the object goes: its centre, uniform over the
+release footprint shrunk by the object's footprint radius, so it fits there at any yaw (hammer:
+±13.8 cm along the pallet, ±3.8 cm across; soda can ±21 × ±11 cm). The object is carried to 12 cm
+above it and let go there; it lands within ~2–4 cm (scripted probe: median 17 mm, worst success
+42 mm).
 
 **Observations.** The actor's `policy` group has only what the real robot can provide — joints,
 forward kinematics and an object pose estimate — 39 values: arm joint positions and velocities, TCP
 position and yaw, the commanded target minus the TCP (`tcp_target_lead`: how far the arm is behind
 its command), gripper closed, the grasp target and the object's yaw, grasp target minus TCP, the
-grasp yaw error, pallet target minus object, last action. Angles are sin/cos pairs, the grasp yaw
+grasp yaw error, place target minus object, last action. Angles are sin/cos pairs, the grasp yaw
 error of twice the angle (a parallel jaw looks the same turned by 180°); for a round object both
 read 0. The critic also gets a `critic` group of simulator ground truth: object orientation and
 velocities, wrist wrench, jaw position, grasped and picked flags.
@@ -273,13 +329,15 @@ velocities, wrist wrench, jaw position, grasped and picked flags.
 | --- | --- | --- | ---: |
 | Approach | `approach_progress` | TCP closes in on the grasp pose, while not holding the object: `φ(t-1) − φ(t)`, `φ = distance + 0.1 m/rad × yaw error` | ×1.0 |
 | | `reached_object` | the rule closes the jaw (once) | +5 |
+| Grasp | `grasped_object` | the jaw stalls on the object, between the pads, still on the table (once): pays for keeping still while the jaw closes | +5 |
 | Pick | `picked_object` | grasped and lifted 2.5 cm (once) | +10 |
-| Transport | `transport_progress` | the object closes in on the point 12 cm above the pallet — only while grasped at both steps | ×1.0 |
-| | `near_bin` | the grasped object enters the pallet's vicinity (once) | +5 |
-| Place | `placed_in_bin` | the rule lets go over the pallet (once) | +20 |
-| Success | `success` | resting in the pallet for 0.4 s; ends the episode | +50 |
-| Failure | `dropped_outside_bin` | picked, then let go and at rest outside the pallet, or fallen off the table; ends the episode | −10 |
+| Transport | `transport_progress` | the object closes in on the point 12 cm above the place target — only while held (picked, jaw still closed) at both steps | ×10 |
+| | `over_bin` | the held object is over the pallet, every corner inside its footprint (once) | +5 |
+| Place | `placed_in_bin` | the rule lets go over the pallet, the object's centre within 3 cm of the place target (once) | +20 |
+| Success | `success` | resting in the pallet within 5 cm of the place target for 0.4 s; ends the episode. The largest reward | +50 |
+| Failure | `dropped_outside_bin` | picked, then let go and at rest anywhere but at the place target (outside the pallet, or in it more than 5 cm off target), or fallen off the table; ends the episode | −10 |
 | | `lost_in_transport` | the object slips out of the jaw away from the pallet | −5 |
+| Collision | `wrist_overload` | only while holding the picked object: the wrist F/T beyond the gripper's and the object's weight — the gripper or the object in it pushing on anything — over 20 N (or 3 N·m, as force at the 0.25 m TCP lever). Approach and pick are not penalised (the pad tips press the table on every grasp) | −0.01 per N over, per step |
 | Efficiency | `time_penalty` | every step | −0.005 |
 | Smoothness | `action_rate` | `‖a(t) − a(t−1)‖²` per step | −0.0005 |
 | | `joint_acceleration` | `‖q̈‖²` of the arm's *commanded* joint targets per step | −0.0001 |
@@ -302,7 +360,7 @@ overflowed the GPU buffers, and about 1 object in 250 was kicked over on its fir
 
 The cell's mesh has only its aluminium frame — bottom rail, top rail, corner posts and, on the ±y
 sides, a middle post; ~70% of each side is open in it, glass in the real cell. `CELL_GLASS_CFGS`
-adds the glass: a faint 10 mm pane per side, table top to top rail (0.94–2.04 m), its inner face
+adds the glass: an invisible (fully transparent) 10 mm collider pane per side, table top to top rail (0.94–2.04 m), its inner face
 on the frame's (`layout.CELL_FRAME_INNER`). It is part of every scene built on
 `TechtoryCellSceneCfg`, the base task's included.
 
